@@ -34,10 +34,18 @@ else
 endif
 
 TEST_DIR = test
-TEST_SRCS := $(shell find $(TEST_DIR) -name "*.cpp")
+TEST_SRCS := $(shell find $(TEST_DIR) -path $(TEST_DIR)/pulse -prune -o -name "*.cpp" -print)
 TEST_OBJS := $(TEST_SRCS:%=$(BUILD_DIR)/%.o)
 TEST_BIN = test
 TEST_LIBS = -lgtest -lwbmqtt_test_utils -lgmock
+
+# Isolate the GPIO syscall and clock doubles from the stock test executable.
+PULSE_BIN = $(BUILD_DIR)/$(TEST_DIR)/pulse-regression
+PULSE_TEST_OBJS = $(BUILD_DIR)/$(TEST_DIR)/test_main.cpp.o $(BUILD_DIR)/$(TEST_DIR)/pulse/pulse.test.cpp.o
+PULSE_COMMON_OBJS ?= $(COMMON_OBJS)
+PULSE_TEST_LIBS ?= $(LDFLAGS) -lgtest
+TEST_RUNNER ?=
+PULSE_WRAP = -Wl,--wrap=ioctl,--wrap=timerfd_create,--wrap=timerfd_settime
 
 export TEST_DIR_ABS = $(shell pwd)/$(TEST_DIR)
 
@@ -62,7 +70,13 @@ $(GPIO_BIN) : $(COMMON_OBJS) $(BUILD_DIR)/src/main.cpp.o
 $(BUILD_DIR)/$(TEST_DIR)/$(TEST_BIN): $(COMMON_OBJS) $(TEST_OBJS)
 	$(CXX) $^ $(LDFLAGS) $(TEST_LIBS) -o $@
 
-test: $(BUILD_DIR)/$(TEST_DIR)/$(TEST_BIN)
+$(PULSE_BIN): $(PULSE_COMMON_OBJS) $(PULSE_TEST_OBJS)
+	$(CXX) $^ $(PULSE_WRAP) $(PULSE_TEST_LIBS) -o $@
+
+test-pulse: $(PULSE_BIN)
+	cd $(dir $(PULSE_BIN)) && $(TEST_RUNNER) ./$(notdir $(PULSE_BIN)) $(PULSE_TEST_ARGS)
+
+test: $(BUILD_DIR)/$(TEST_DIR)/$(TEST_BIN) test-pulse
 	rm -f $(TEST_DIR)/*.dat.out
 	if [ "$(shell arch)" != "armv7l" ] && [ "$(CROSS_COMPILE)" = "" ] || [ "$(CROSS_COMPILE)" = "x86_64-linux-gnu-" ]; then \
 		valgrind $(VALGRIND_FLAGS) $(BUILD_DIR)/$(TEST_DIR)/$(TEST_BIN) $(TEST_ARGS) || \
@@ -71,7 +85,7 @@ test: $(BUILD_DIR)/$(TEST_DIR)/$(TEST_BIN)
 			exit 1; \
 		else $(TEST_DIR)/abt.sh show; exit 1; fi; \
 	else \
-		$(BUILD_DIR)/$(TEST_DIR)/$(TEST_BIN) $(TEST_ARGS) || { $(TEST_DIR)/abt.sh show; exit 1; } \
+		$(TEST_RUNNER) $(BUILD_DIR)/$(TEST_DIR)/$(TEST_BIN) $(TEST_ARGS) || { $(TEST_DIR)/abt.sh show; exit 1; } \
 	fi
 ifneq ($(DEBUG),)
 	gcovr $(GCOVR_FLAGS) $(BUILD_DIR)/$(SRC_DIR) $(BUILD_DIR)/$(TEST_DIR)
@@ -95,4 +109,4 @@ install: all
 	install -Dm0644 wb-mqtt-gpio.wbconfigs $(DESTDIR)/etc/wb-configs.d/13wb-mqtt-gpio
 
 
-.PHONY: all clean test
+.PHONY: all clean test test-pulse
