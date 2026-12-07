@@ -169,10 +169,8 @@ void TGpioChipDriver::ArmCounterTimer(const PGpioLine& line)
 {
     const auto timer = line->GetTimerFd();
     const auto debounce = line->GetConfig()->DebounceTimeout;
-    if (debounce == chrono::microseconds::zero()) {
-        CancelCounterTimer(line);
-        return;
-    }
+    // A zero timerfd interval disarms it. Even with debounce disabled,
+    // defer the commit until the queued GPIO records have been drained.
     // UpdateIfStable requires strictly more than the configured duration.
     const auto delay = debounce + chrono::microseconds(1);
     CounterDeadlines[timer] = TClock::now() + delay;
