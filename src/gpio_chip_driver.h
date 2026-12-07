@@ -3,6 +3,7 @@
 #include "declarations.h"
 #include "types.h"
 
+#include <chrono>
 #include <functional>
 #include <unordered_map>
 #include <vector>
@@ -20,6 +21,14 @@ class TGpioChipDriver
     TGpioTimersMap Timers;
     PGpioChip Chip;
     bool AddedToEpoll;
+    using TClock = std::chrono::steady_clock;
+    std::unordered_map<int, TClock::time_point> CounterBaselines; // keyed by GPIO fd
+    std::unordered_map<int, TClock::time_point> CounterDeadlines; // keyed by timer fd
+
+    void ArmCounterTimer(const PGpioLine&);
+    void CancelCounterTimer(const PGpioLine&);
+    void SetCounterBaseline(const PGpioLine&, bool level);
+    void SetReadError(const PGpioLine&);
 
 public:
     using TGpioLineHandler = std::function<void(const PGpioLine&)>;

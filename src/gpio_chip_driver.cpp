@@ -165,6 +165,47 @@ void TGpioChipDriver::SetIntervalTimer(int tfd, std::chrono::microseconds interv
     }
 }
 
+void TGpioChipDriver::ArmCounterTimer(const PGpioLine& line)
+{
+    const auto timer = line->GetTimerFd();
+    const auto debounce = line->GetConfig()->DebounceTimeout;
+    if (debounce == chrono::microseconds::zero()) {
+        CancelCounterTimer(line);
+        return;
+    }
+    // UpdateIfStable requires strictly more than the configured duration.
+    const auto delay = debounce + chrono::microseconds(1);
+    CounterDeadlines[timer] = TClock::now() + delay;
+    SetIntervalTimer(timer, delay);
+}
+
+void TGpioChipDriver::CancelCounterTimer(const PGpioLine& line)
+{
+    const auto timer = line->GetTimerFd();
+    if (CounterDeadlines.erase(timer)) {
+        SetIntervalTimer(timer, chrono::microseconds::zero());
+    }
+}
+
+void TGpioChipDriver::SetCounterBaseline(const PGpioLine& line, bool level)
+{
+    CancelCounterTimer(line);
+    // The ioctl is not atomic with the event queue. Events timestamped at or
+    // before this completed sample cannot be assigned to the new baseline.
+    CounterBaselines[line->GetFd()] = TClock::now();
+    line->SetCachedValue(level);
+    line->SetCachedValueUnfiltered(level);
+}
+
+void TGpioChipDriver::SetReadError(const PGpioLine& line)
+{
+    if (line->GetCounter() && line->GetInterruptSupport() == EInterruptSupport::YES) {
+        CancelCounterTimer(line);
+        line->SetCachedValueUnfiltered(line->GetValue());
+    }
+    line->SetError("r");
+}
+
 TGpioChipDriver::TGpioLinesByOffsetMap TGpioChipDriver::MapLinesByOffset() const
 {
     TGpioLinesByOffsetMap linesByOffset;
@@ -237,18 +278,43 @@ bool TGpioChipDriver::HandleGpioInterrupt(const PGpioLine& line, const TInterrup
         }
 
         auto time = ctx.ToSteadyClock(data.timestamp);
-
-        gpiohandle_data values;
-        if (ioctl(fd, GPIOHANDLE_GET_LINE_VALUES_IOCTL, &values) < 0) {
-            LOG(Error) << "GPIOHANDLE_GET_LINE_VALUES_IOCTL failed: " << strerror(errno);
-            line->SetError("r");
-            return false;
+        const auto baseline = CounterBaselines.find(fd);
+        if (baseline != CounterBaselines.end() && time <= baseline->second) {
+            continue;
         }
 
+        gpiohandle_data values{};
+        if (ioctl(fd, GPIOHANDLE_GET_LINE_VALUES_IOCTL, &values) < 0) {
+            LOG(Error) << "GPIOHANDLE_GET_LINE_VALUES_IOCTL failed: " << strerror(errno);
+            SetReadError(line);
+            return isHandled;
+        }
+
+        if (line->GetCounter() && (baseline == CounterBaselines.end() || !line->GetError().empty())) {
+            SetCounterBaseline(line, values.values[0]);
+            line->ClearError();
+            continue;
+        }
+
+        if (line->GetCounter()) {
+            const auto deadline = CounterDeadlines.find(line->GetTimerFd());
+            // Preserve a window that already matured before the next queued
+            // edge, even if epoll delivers that edge before the timer fd.
+            if (deadline != CounterDeadlines.end() && time >= deadline->second) {
+                isHandled |= HandleTimerInterrupt(line);
+            }
+        }
         line->SetCachedValueUnfiltered(values.values[0]);
+        // A queued IRQ may predate a sample already put into the debouncer by polling.
+        if (line->GetCounter()) {
+            time = std::max(time, line->GetInterruptionTimepoint());
+        }
         line->HandleInterrupt(time); // record interrupt time, (re)arm debounce window
-        SetIntervalTimer(line->GetTimerFd(), line->GetConfig()->DebounceTimeout);
-        isHandled = true;
+        if (line->GetCounter()) {
+            ArmCounterTimer(line);
+        } else {
+            SetIntervalTimer(line->GetTimerFd(), line->GetConfig()->DebounceTimeout);
+        }
     }
     return isHandled;
 }
@@ -257,10 +323,22 @@ bool TGpioChipDriver::HandleTimerInterrupt(const PGpioLine& line)
 {
     bool isHandled = false;
 
-    if (line->UpdateIfStable(chrono::steady_clock::now())) {
+    const auto now = TClock::now();
+    if (line->GetCounter()) {
+        const auto deadline = CounterDeadlines.find(line->GetTimerFd());
+        if (deadline == CounterDeadlines.end() || now < deadline->second || !line->GetError().empty()) {
+            return false;
+        }
+        if (line->UpdateIfStable(now)) {
+            CancelCounterTimer(line);
+            return true;
+        }
+        return false;
+    }
+
+    if (line->UpdateIfStable(now)) {
         isHandled = true;
-        SetIntervalTimer(line->GetTimerFd(),
-                         std::chrono::microseconds(0)); // disarm timer
+        SetIntervalTimer(line->GetTimerFd(), chrono::microseconds::zero());
     }
     return isHandled;
 }
@@ -278,13 +356,18 @@ bool TGpioChipDriver::HandleInterrupt(const TInterruptionContext& ctx)
             const auto& lines = itFdLines->second;
             assert(lines.size() == 1);
             const auto& line = lines.front();
-            HandleGpioInterrupt(line, ctx);
+            isHandled |= HandleGpioInterrupt(line, ctx);
 
             // timer event fired: check, is value stable or bouncing
         } else {
             auto itFdTimers = Timers.find(fd);
             if (itFdTimers != Timers.end()) {
                 const auto& line = itFdTimers->second.front();
+                if (line->GetCounter() && CounterDeadlines.contains(fd)) {
+                    // A ready timer may belong to a superseded window. Drain
+                    // pending events for this line first, regardless of epoll order.
+                    isHandled |= HandleGpioInterrupt(line, ctx);
+                }
                 isHandled |= HandleTimerInterrupt(line);
             }
         }
@@ -510,7 +593,7 @@ void TGpioChipDriver::PollLinesValues(const TGpioLines& lines)
             LOG(Error) << "GPIOHANDLE_GET_LINE_VALUES_IOCTL failed: " << strerror(errno);
             for (const auto& line: lines) {
                 LOG(Error) << "Treating " << line->DescribeShort() << " as disconnected";
-                line->SetError("r");
+                SetReadError(line);
             }
         }
         return;
@@ -536,6 +619,28 @@ void TGpioChipDriver::PollLinesValues(const TGpioLines& lines)
         LOG(Debug) << "Poll " << line->DescribeShort() << " old value: " << oldValue << " new value: " << newValue;
 
         if (!line->IsOutput()) {
+            if (line->GetCounter() && line->GetInterruptSupport() == EInterruptSupport::YES) {
+                // Poll and IRQ must share the debouncer: changing the committed
+                // level here can erase a transition whose IRQ is already queued.
+                if (recovery) {
+                    // A level observed across a read error is a baseline, not a pulse.
+                    SetCounterBaseline(line, newValue);
+                } else if (line->GetValueUnfiltered() != newValue) {
+                    const auto edge = line->GetInterruptEdge();
+                    const bool wouldCount = oldValue != newValue &&
+                                            (edge == EGpioEdge::BOTH || (newValue && edge == EGpioEdge::RISING) ||
+                                             (!newValue && edge == EGpioEdge::FALLING));
+                    // A snapshot alone must not create a pulse on an IRQ input.
+                    // It may still cancel a bouncing edge or recover the non-counted level.
+                    if (wouldCount) {
+                        continue;
+                    }
+                    line->SetCachedValueUnfiltered(newValue);
+                    line->HandleInterrupt(now);
+                    ArmCounterTimer(line);
+                }
+                continue;
+            }
             /* if value changed for input we simulate interrupt */
             if (recovery || oldValue != newValue) {
                 line->HandleInterrupt(now);
@@ -559,7 +664,7 @@ void TGpioChipDriver::ReadLinesValues(const TGpioLines& lines)
     if (ioctl(fd, GPIOHANDLE_GET_LINE_VALUES_IOCTL, &data) < 0) {
         LOG(Error) << "GPIOHANDLE_GET_LINE_VALUES_IOCTL failed: " << strerror(errno);
         for (const auto& line: lines) {
-            line->SetError("r");
+            SetReadError(line);
         }
         return;
     }
@@ -568,7 +673,13 @@ void TGpioChipDriver::ReadLinesValues(const TGpioLines& lines)
     for (const auto& line: lines) {
         assert(line->GetFd() == fd);
 
-        line->SetCachedValue(data.values[i++]);
+        const auto value = data.values[i++];
+        if (line->GetCounter() && line->GetInterruptSupport() == EInterruptSupport::YES) {
+            SetCounterBaseline(line, value);
+            line->ClearError();
+        } else {
+            line->SetCachedValue(value);
+        }
     }
 }
 
@@ -583,6 +694,8 @@ void TGpioChipDriver::ReListenLine(PGpioLine line)
 
     Lines.erase(oldFd);
     Timers.erase(oldTimerFd);
+    CounterBaselines.erase(oldFd);
+    CounterDeadlines.erase(oldTimerFd);
     close(oldFd);
 
     bool ok = TryListenLine(line);
@@ -675,7 +788,7 @@ void TGpioChipDriver::ReadInputValues()
     for (const auto& fdLines: Lines) {
         TGpioLines linesToRead;
         for (auto line: fdLines.second) {
-            if (!line->IsOutput() && !line->GetCounter()) {
+            if (!line->IsOutput() && (!line->GetCounter() || line->GetInterruptSupport() == EInterruptSupport::YES)) {
                 linesToRead.push_back(line);
             }
         }
