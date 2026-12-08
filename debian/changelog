@@ -1,3 +1,10 @@
+wb-mqtt-gpio (2.20.2) stable; urgency=medium
+
+  * Preserve IRQ counter transitions when polling precedes debounce.
+  * Keep zero-debounce IRQ counters armed and add regression tests.
+
+ -- OpenClaw local review <review@localhost>  Tue, 08 Dec 2026 21:16:31 +0300
+
 wb-mqtt-gpio (2.20.1) stable; urgency=medium
 
   * Update LICENSE: Wiren Board as the copyright holder,
