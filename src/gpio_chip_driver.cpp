@@ -536,6 +536,15 @@ void TGpioChipDriver::PollLinesValues(const TGpioLines& lines)
         LOG(Debug) << "Poll " << line->DescribeShort() << " old value: " << oldValue << " new value: " << newValue;
 
         if (!line->IsOutput()) {
+            // Via debouncer: a direct set would swallow an already queued IRQ edge
+            if (line->GetCounter() && line->GetInterruptSupport() == EInterruptSupport::YES && !recovery) {
+                if (line->GetValueUnfiltered() != newValue) {
+                    line->SetCachedValueUnfiltered(newValue);
+                    line->HandleInterrupt(now);
+                    SetIntervalTimer(line->GetTimerFd(), line->GetConfig()->DebounceTimeout);
+                }
+                continue;
+            }
             /* if value changed for input we simulate interrupt */
             if (recovery || oldValue != newValue) {
                 line->HandleInterrupt(now);
@@ -568,7 +577,9 @@ void TGpioChipDriver::ReadLinesValues(const TGpioLines& lines)
     for (const auto& line: lines) {
         assert(line->GetFd() == fd);
 
-        line->SetCachedValue(data.values[i++]);
+        const auto value = data.values[i++];
+        line->SetCachedValue(value);
+        line->SetCachedValueUnfiltered(value);
     }
 }
 
@@ -675,7 +686,7 @@ void TGpioChipDriver::ReadInputValues()
     for (const auto& fdLines: Lines) {
         TGpioLines linesToRead;
         for (auto line: fdLines.second) {
-            if (!line->IsOutput() && !line->GetCounter()) {
+            if (!line->IsOutput()) {
                 linesToRead.push_back(line);
             }
         }
