@@ -38,6 +38,7 @@ public:
     void SetIntervalTimer(int tfd, std::chrono::microseconds intervalUs);
 
     bool PollLines();
+    void HandlePolledInputValue(const PGpioLine&, bool value, const TTimePoint& now, bool recovery);
 
     void ForEachLine(const TGpioLineHandler&) const;
 
