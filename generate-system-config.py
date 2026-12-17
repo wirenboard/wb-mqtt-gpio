@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+import tempfile
 
 SYS_CONFFILE = "/var/lib/wb-mqtt-gpio/conf.d/system.conf"
 SCHEMA_FILE = "/usr/share/wb-mqtt-gpio/wb-mqtt-gpio.schema.json"
@@ -111,9 +112,26 @@ def get_phandle_map():
     return phandle_map
 
 
+def write_atomically(path, content):
+    # The temporary file name has no ".conf" and ".schema.json" in it,
+    # so wb-mqtt-gpio and wb-mqtt-confed never load it from their directories
+    with tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", dir=os.path.dirname(path), prefix=".system-", suffix=".tmp", delete=False
+    ) as f:
+        tmp = f.name
+        try:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+            os.chmod(tmp, 0o644)
+        except BaseException:
+            os.unlink(tmp)
+            raise
+    os.replace(tmp, path)
+
+
 def write_json_if_changed(path, data, **dump_args):
-    # The script runs before every service start, so skip writing the same content again.
-    # A new content is written to a temporary file and renamed, so readers never see a partly written file
+    # The script runs before every service start, so the same content is not written again
     content = json.dumps(data, indent=2, **dump_args)
     try:
         with open(path, encoding="utf-8") as f:
@@ -121,10 +139,7 @@ def write_json_if_changed(path, data, **dump_args):
                 return
     except (OSError, UnicodeDecodeError):
         pass
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        f.write(content)
-    os.replace(tmp_path, path)
+    write_atomically(path, content)
 
 
 def main():
