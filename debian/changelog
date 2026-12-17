@@ -1,10 +1,10 @@
 wb-mqtt-gpio (2.20.3) stable; urgency=medium
 
-  * Exit with code 7 instead of 1 when no GPIO lines are configured,
-    so systemd doesn't restart the service. Lines set by GPIO numbers
-    of missing chips are still an error (code 1), not an empty config
-  * Start errors (bad config, MQTT and GPIO chip errors) used to abort
-    the service with a core dump instead of returning the exit code
+  * Exit with code 7 when no GPIO lines are configured, so systemd doesn't
+    restart the service. Lines set by GPIO numbers of missing chips are
+    still an error (code 1), not an empty config
+  * Start errors (empty or bad config, MQTT and GPIO chip errors) used to
+    abort the service with a core dump instead of returning the exit code
   * Exit with code 2 on invalid arguments (including non-numeric -d and -p
     values, which used to abort the service) and when the MQTT broker refuses
     the credentials on start
