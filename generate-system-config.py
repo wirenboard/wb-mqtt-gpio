@@ -111,6 +111,22 @@ def get_phandle_map():
     return phandle_map
 
 
+def write_json_if_changed(path, data, **dump_args):
+    # The script runs before every service start, so skip writing the same content again.
+    # A new content is written to a temporary file and renamed, so readers never see a partly written file
+    content = json.dumps(data, indent=2, **dump_args)
+    try:
+        with open(path, encoding="utf-8") as f:
+            if f.read() == content:
+                return
+    except (OSError, UnicodeDecodeError):
+        pass
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.replace(tmp_path, path)
+
+
 def main():
     if not os.path.isdir("/sys/firmware/devicetree/base/wirenboard/gpios"):
         print("/sys/firmware/devicetree/base/wirenboard/gpios is missing")
@@ -168,8 +184,7 @@ def main():
         "channels": channels,
     }
 
-    with open(SYS_CONFFILE, "w") as f:
-        json.dump(gpiosysconf, f, indent=2)
+    write_json_if_changed(SYS_CONFFILE, gpiosysconf)
 
     # generate confed schema by filtering schema file
     with open(SCHEMA_FILE) as f:
@@ -192,8 +207,7 @@ def main():
         "enum"
     ] = output_names
 
-    with open(CONFED_SCHEMA_FILE, "w", encoding="utf-8") as f:
-        json.dump(schema, f, indent=2, ensure_ascii=False)
+    write_json_if_changed(CONFED_SCHEMA_FILE, schema, ensure_ascii=False)
 
     return 0
 
