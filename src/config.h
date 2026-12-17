@@ -53,6 +53,8 @@ struct TGpioDriverConfig
     WBMQTT::TPublishParameters PublishParameters;
     std::chrono::milliseconds PublishPeriod = std::chrono::milliseconds(0);
     std::vector<TGpioChipConfig> Chips;
+    // Lines set by a sysfs GPIO number that is not mapped to any GPIO chip, so they are not in Chips
+    size_t UnresolvedLinesCount = 0;
 };
 
 struct TConfigValidationHints
