@@ -4,6 +4,7 @@
 #include "log.h"
 #include "utils.h"
 
+#include <wblib/exceptions.h>
 #include <wblib/json_utils.h>
 #include <wblib/signal_handling.h>
 #include <wblib/wbmqtt.h>
@@ -15,6 +16,7 @@
 // From LSB
 #define EXIT_INVALIDARGUMENT 2 // Invalid or excess arguments
 #define EXIT_NOTCONFIGURED 6   // The program is not configured
+#define EXIT_NOTRUNNING 7      // The program is not running: no GPIO lines are configured, nothing to do
 
 using namespace std;
 
@@ -26,7 +28,6 @@ const auto WBMQTT_DB_FILE = "/var/lib/wb-mqtt-gpio/libwbmqtt.db";
 const auto CONFIG_FILE = "/etc/wb-mqtt-gpio.conf";
 const auto SYSTEM_CONFIGS_DIR = "/var/lib/wb-mqtt-gpio/conf.d";
 const auto CONFIG_SCHEMA_FILE = "/var/lib/wb-mqtt-confed/schemas/wb-mqtt-gpio.schema.json";
-const auto GPIO_DRIVER_INIT_TIMEOUT_S = chrono::seconds(30);
 const auto GPIO_DRIVER_STOP_TIMEOUT_S = chrono::seconds(60); // topic cleanup can take a lot of time
 
 namespace
@@ -64,6 +65,21 @@ namespace
              << "  -J           Make /etc/wb-mqtt-gpio.conf from wb-mqtt-confed output" << endl;
     }
 
+    int ParseIntOption(char option, const char* value, int min, int max)
+    {
+        try {
+            size_t pos = 0;
+            auto res = stoi(value, &pos);
+            if (value[pos] == '\0' && res >= min && res <= max) {
+                return res;
+            }
+        } catch (const std::exception&) {
+        }
+        cout << "Invalid -" << option << " parameter value " << value << endl;
+        PrintUsage();
+        exit(EXIT_INVALIDARGUMENT);
+    }
+
     void ParseCommandLine(int argc,
                           char* argv[],
                           WBMQTT::TMosquittoMqttConfig& mqttConfig,
@@ -76,13 +92,13 @@ namespace
         while ((c = getopt(argc, argv, "d:c:h:p:u:P:T:jJ")) != -1) {
             switch (c) {
                 case 'd':
-                    debugLevel = static_cast<DebugLevel>(stoi(optarg));
+                    debugLevel = static_cast<DebugLevel>(ParseIntOption('d', optarg, -3, 3));
                     break;
                 case 'c':
                     customConfig = optarg;
                     break;
                 case 'p':
-                    mqttConfig.Port = stoi(optarg);
+                    mqttConfig.Port = ParseIntOption('p', optarg, 0, 65535);
                     break;
                 case 'h':
                     mqttConfig.Host = optarg;
@@ -204,11 +220,6 @@ namespace
                 WBMQTT::Debug.SetEnabled(true);
                 Debug.SetEnabled(true);
                 break;
-
-            default:
-                cout << "Invalid -d parameter value " << static_cast<int32_t>(level) << endl;
-                PrintUsage();
-                exit(EXIT_INVALIDARGUMENT);
         }
     }
 } // namespace
@@ -221,28 +232,17 @@ int main(int argc, char* argv[])
 
     string configFileName;
     ParseCommandLine(argc, argv, mqttConfig, configFileName, debugLevel);
-
-    WBMQTT::TPromise<void> initialized;
+    SetDebugLevel(debugLevel);
 
     WBMQTT::SetThreadName("wb-mqtt-gpio");
     WBMQTT::SignalHandling::Handle({SIGINT, SIGTERM});
     WBMQTT::SignalHandling::OnSignals({SIGINT, SIGTERM}, [&] { WBMQTT::SignalHandling::Stop(); });
-
-    /* if signal arrived before driver is initialized:
-        wait some time to initialize and then exit gracefully
-        else if timed out: exit with error
-    */
-    WBMQTT::SignalHandling::SetWaitFor(GPIO_DRIVER_INIT_TIMEOUT_S, initialized.GetFuture(), [&] {
-        LOG(Error) << "Driver takes too long to initialize. Exiting.";
-        exit(EXIT_FAILURE);
-    });
 
     /* if handling of signal takes too much time: exit with error */
     WBMQTT::SignalHandling::SetOnTimeout(GPIO_DRIVER_STOP_TIMEOUT_S, [&] {
         LOG(Error) << "Driver takes too long to stop. Exiting.";
         exit(EXIT_FAILURE);
     });
-    WBMQTT::SignalHandling::Start();
 
     TLinuxKernelVersion kernel = GetLinuxKernelVersion();
 
@@ -264,10 +264,20 @@ int main(int argc, char* argv[])
         return EXIT_NOTCONFIGURED;
     }
 
-    if (debugLevel != DebugLevel::NONE) {
-        SetDebugLevel(debugLevel);
-    } else if (config.Debug) {
+    if (debugLevel == DebugLevel::NONE && config.Debug) {
         SetDebugLevel(DebugLevel::DEBUG_GPIO);
+    }
+
+    if (config.Chips.empty()) {
+        // Lines with GPIO numbers of missing chips are configured, but can't be used: it is an error, not
+        // an empty config. Exit with a failure, so the service is restarted, maybe the chips will appear
+        if (config.UnresolvedLinesCount != 0) {
+            LOG(Error) << "FATAL: GPIO chips are not found for any of " << config.UnresolvedLinesCount
+                       << " configured GPIO lines";
+            return EXIT_FAILURE;
+        }
+        LOG(Info) << "No GPIO lines are configured, nothing to do. Exiting";
+        return EXIT_NOTRUNNING;
     }
 
     try {
@@ -292,8 +302,11 @@ int main(int argc, char* argv[])
             mqttDriver.reset();
         });
 
-        initialized.Complete();
+        WBMQTT::SignalHandling::Start();
         WBMQTT::SignalHandling::Wait();
+    } catch (const WBMQTT::TMqttAuthException& e) {
+        LOG(Error) << "FATAL: " << e.what();
+        return EXIT_INVALIDARGUMENT;
     } catch (const std::exception& e) {
         LOG(Error) << "FATAL: " << e.what();
         return EXIT_FAILURE;

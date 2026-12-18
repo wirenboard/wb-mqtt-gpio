@@ -86,6 +86,21 @@ TEST_F(TConfigTest, good_config)
     ASSERT_EQ(cfg.Chips[0].Lines[0].DebounceTimeout, std::chrono::microseconds(20000));
 }
 
+TEST_F(TConfigTest, empty_config)
+{
+    TGpioDriverConfig cfg = LoadConfig("", testRootDir + "/empty/empty.conf", "", schemaFile);
+    ASSERT_TRUE(cfg.Chips.empty());
+    ASSERT_EQ(cfg.UnresolvedLinesCount, 0);
+}
+
+// A line with a GPIO number which is not mapped to any chip is configured, so the config is not empty
+TEST_F(TConfigTest, unresolved_gpio_number)
+{
+    TGpioDriverConfig cfg = LoadConfig("", testRootDir + "/empty/unresolved.conf", "", schemaFile);
+    ASSERT_TRUE(cfg.Chips.empty());
+    ASSERT_EQ(cfg.UnresolvedLinesCount, 1);
+}
+
 TEST_F(TConfigTest, optional_config)
 {
     TGpioDriverConfig cfg =

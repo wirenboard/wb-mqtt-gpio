@@ -79,6 +79,7 @@ namespace
                     tie(chipNumber, lineConfig.Offset) = FromSysfsGpio(gpioNumber);
                 } catch (const TGpioDriverException& e) {
                     LOG(Error) << "Skipping GPIO " << gpioNumber << " reason: " << e.what();
+                    ++cfg.UnresolvedLinesCount;
                     continue;
                 }
                 path = GpioChipNumberToPath(chipNumber);
